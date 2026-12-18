@@ -38,6 +38,9 @@ export function openTextFile(accept: string): Promise<OpenedFile | null> {
       reader.onerror = () => resolve(null);
       reader.readAsText(file);
     });
+    // 選択画面でキャンセルするとchangeは発火しないため、cancelイベント(Chrome/Edge 113〜)で解決する。
+    // これが無いとPromiseが永久に解決せず、待っている側(環境の読込など)が途中で止まったままになる。
+    input.addEventListener("cancel", () => resolve(null));
     input.click();
   });
 }
@@ -74,6 +77,8 @@ export function openBinaryFile(accept: string): Promise<OpenBinaryResult> {
       reader.onerror = () => resolve({ ok: false, reason: "readError" });
       reader.readAsArrayBuffer(file);
     });
+    // openTextFileと同じ理由(キャンセル時にchangeが発火しない)。
+    input.addEventListener("cancel", () => resolve({ ok: false, reason: "cancelled" }));
     input.click();
   });
 }

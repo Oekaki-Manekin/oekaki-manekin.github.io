@@ -12,6 +12,7 @@ import { CANVAS_FRAME_PRESETS, type CanvasFramePresetId } from "./CanvasFrameOve
 import { PropPanel, type PropPanelCallbacks } from "./PropPanel";
 import type { PropInstance, GizmoMode } from "../posing/PropController";
 import { storage } from "../io/platform";
+import type { EnvironmentDisplaySettings } from "../io/environmentFile";
 import { LOCKED_TOOLTIP, SECTION_NOTES, sectionState, type SectionKey } from "../config/featureFlags";
 import {
   BUILD_LABELS,
@@ -65,6 +66,8 @@ export interface PanelCallbacks extends FingerPanelCallbacks, PoseLibraryCallbac
   onFocalLengthChange(mm: number): void;
   onSavePose(): void;
   onLoadPose(): void;
+  onSaveEnvironment(): void;
+  onLoadEnvironment(): void;
   onExportPNG(transparent: boolean, cropToFrame: boolean): void;
   onExportMultiAnglePNG(transparent: boolean, cropToFrame: boolean, includeTop: boolean): void;
   onShowHelp(): void;
@@ -232,6 +235,20 @@ export class PanelUI {
   private poseLibraryPanel!: PoseLibraryPanel;
   private savedCameraPanel!: SavedCameraPanel;
   private propPanel!: PropPanel;
+  // 「環境を保存」で読み書きする表示設定の入力欄(コンストラクタ内のローカル変数だったものを参照だけ保持)。
+  private displayInputs!: {
+    outline: HTMLInputElement;
+    outlineSolid: HTMLInputElement;
+    eyeLevel: HTMLInputElement;
+    groundContact: HTMLInputElement;
+    frameVisible: HTMLInputElement;
+    framePreset: HTMLSelectElement;
+    frameSwapped: HTMLInputElement;
+    frameCustomW: HTMLInputElement;
+    frameCustomH: HTMLInputElement;
+    lightMarker: HTMLInputElement;
+    shadow: HTMLInputElement;
+  };
 
   constructor(private readonly callbacks: PanelCallbacks) {
     this.element = document.createElement("div");
@@ -699,6 +716,20 @@ export class PanelUI {
     shadowLabel.appendChild(document.createTextNode("影を表示"));
     lightSec.body.appendChild(shadowLabel);
 
+    this.displayInputs = {
+      outline: outlineCheckbox,
+      outlineSolid: outlineModeCheckbox,
+      eyeLevel: eyeLevelCheckbox,
+      groundContact: groundContactCheckbox,
+      frameVisible: frameCheckbox,
+      framePreset: frameRatioSelect,
+      frameSwapped: frameSwapCheckbox,
+      frameCustomW: customWInput,
+      frameCustomH: customHInput,
+      lightMarker: lightMarkerCheckbox,
+      shadow: shadowCheckbox,
+    };
+
     // --- 小物 ---
     const propSec = section(this.element, "小物");
     this.propPanel = new PropPanel(callbacks);
@@ -859,6 +890,24 @@ export class PanelUI {
     ioRow.appendChild(saveBtn);
     ioRow.appendChild(loadBtn);
     ioSec.body.appendChild(ioRow);
+
+    // 作業中のシーン全体(全キャラ・小物・ライティング・表示設定・カメラ)を1ファイルにまとめる
+    // (2026-12-18、ユーザー要望)。上の「ポーズ」は選択中の1体分だけ。
+    const envRow = document.createElement("div");
+    envRow.className = "button-row";
+    const saveEnvBtn = document.createElement("button");
+    saveEnvBtn.type = "button";
+    saveEnvBtn.textContent = "環境を保存(JSON)";
+    saveEnvBtn.title = "ポーズ・小物の配置・ライティング・表示設定・カメラなど、作業中の状態を丸ごと保存します";
+    saveEnvBtn.addEventListener("click", () => callbacks.onSaveEnvironment());
+    const loadEnvBtn = document.createElement("button");
+    loadEnvBtn.type = "button";
+    loadEnvBtn.textContent = "環境を読込(JSON)";
+    loadEnvBtn.title = "保存した環境を読み込みます(今の作業内容は置き換わります)";
+    loadEnvBtn.addEventListener("click", () => callbacks.onLoadEnvironment());
+    envRow.appendChild(saveEnvBtn);
+    envRow.appendChild(loadEnvBtn);
+    ioSec.body.appendChild(envRow);
 
     const transparentLabel = document.createElement("label");
     transparentLabel.className = "checkbox-row";
@@ -1082,5 +1131,92 @@ export class PanelUI {
 
   refreshProps(instances: readonly PropInstance[], selectedId: string | null, gizmoMode: GizmoMode): void {
     this.propPanel.refresh(instances, selectedId, gizmoMode);
+  }
+
+  /** 「カメラ・表示」「ライティング」の現在の設定値(環境の保存用)。パネルの入力欄が状態の正本。 */
+  getDisplaySettings(): EnvironmentDisplaySettings {
+    const d = this.displayInputs;
+    let shadingMode: ShadingMode = "normal";
+    for (const [mode, btn] of this.shadingModeButtons) {
+      if (btn.classList.contains("button--active")) shadingMode = mode;
+    }
+    return {
+      grid: this.gridCheckbox.checked,
+      backgroundColor: this.backgroundColorInput.value,
+      outline: d.outline.checked,
+      outlineSolid: d.outlineSolid.checked,
+      outlineStrength: Number(this.outlineStrengthInput.value),
+      eyeLevel: d.eyeLevel.checked,
+      groundContact: d.groundContact.checked,
+      shadingMode,
+      canvasFrame: {
+        visible: d.frameVisible.checked,
+        presetId: d.framePreset.value as CanvasFramePresetId,
+        swapped: d.frameSwapped.checked,
+        customWidth: Number(d.frameCustomW.value),
+        customHeight: Number(d.frameCustomH.value),
+      },
+      light: {
+        azimuthDeg: Number(this.lightAzimuthInput.value),
+        elevationDeg: Number(this.lightElevationInput.value),
+        markerVisible: d.lightMarker.checked,
+        shadow: d.shadow.checked,
+      },
+    };
+  }
+
+  /**
+   * 表示設定を一括で反映する(環境の読み込み用)。欠けている項目は現在値のまま。
+   * 入力欄へ値を入れてから、ユーザー操作と同じイベントを発火させる。シーンへの反映や
+   * 連動するUI(輪郭線の種類欄の表示切替・カスタム比率欄など)を既存のリスナーにそのまま任せ、
+   * 反映経路を2つに増やさないため(片方だけ直して食い違うのを防ぐ)。
+   */
+  applyDisplaySettings(partial: Partial<EnvironmentDisplaySettings>): void {
+    const cur = this.getDisplaySettings();
+    const s: EnvironmentDisplaySettings = {
+      ...cur,
+      ...partial,
+      canvasFrame: { ...cur.canvasFrame, ...(partial.canvasFrame ?? {}) },
+      light: { ...cur.light, ...(partial.light ?? {}) },
+    };
+    const d = this.displayInputs;
+    const setChecked = (input: HTMLInputElement, checked: boolean): void => {
+      input.checked = checked;
+      input.dispatchEvent(new Event("change"));
+    };
+    const setValue = (input: HTMLInputElement | HTMLSelectElement, value: string, eventName: "input" | "change"): void => {
+      input.value = value;
+      input.dispatchEvent(new Event(eventName));
+    };
+
+    setChecked(this.gridCheckbox, s.grid);
+    setValue(this.backgroundColorInput, s.backgroundColor, "input");
+    // 輪郭線は ON/OFF → 種類 → 強さ の順(種類の切替が強さ欄のラベルを書き換えるため)。
+    setChecked(d.outline, s.outline);
+    setChecked(d.outlineSolid, s.outlineSolid);
+    setValue(this.outlineStrengthInput, String(s.outlineStrength), "input");
+    setChecked(d.eyeLevel, s.eyeLevel);
+    setChecked(d.groundContact, s.groundContact);
+    this.shadingModeButtons.get(s.shadingMode)?.click();
+
+    // キャンバス枠はカスタム比率 → 種類 → 縦横入替 → 表示 の順。
+    d.frameCustomW.value = String(s.canvasFrame.customWidth);
+    setValue(d.frameCustomH, String(s.canvasFrame.customHeight), "input");
+    if ([...d.framePreset.options].some((o) => o.value === s.canvasFrame.presetId)) {
+      setValue(d.framePreset, s.canvasFrame.presetId, "change");
+    }
+    setChecked(d.frameSwapped, s.canvasFrame.swapped);
+    setChecked(d.frameVisible, s.canvasFrame.visible);
+
+    // 方位と高さは同じリスナーが両方の値を読むので、両方入れてから1回だけ発火させる。
+    this.lightAzimuthInput.value = String(s.light.azimuthDeg);
+    setValue(this.lightElevationInput, String(s.light.elevationDeg), "input");
+    setChecked(d.lightMarker, s.light.markerVisible);
+    setChecked(d.shadow, s.light.shadow);
+  }
+
+  /** 小物の寸法欄(cm)を現在の拡大率に合わせ直す(ギズモの拡大縮小に追従させる)。 */
+  updatePropSizeDisplay(): void {
+    this.propPanel.updateSizeDisplay();
   }
 }

@@ -31,6 +31,28 @@ const _gripPos = new THREE.Vector3();
 const _rawWorldQuat = new THREE.Quaternion();
 const _normWorldQuat = new THREE.Quaternion();
 
+/**
+ * 小物の「拡大率1のときの外形寸法」(メートル、グループのローカル軸 [X=幅, Y=高さ, Z=奥行])。
+ * propDefsのpartsから外接箱を計算するだけで、partsの値は変更しない。
+ * 円柱はCylinderGeometryと同じくローカルY軸方向に長さを持つ。
+ * 寸法のcm入力(2026-12-18、ユーザー要望)で、拡大率⇔実寸の換算に使う。
+ */
+export function getPropBaseSizeMeters(typeId: PropTypeId): [number, number, number] {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const part of PROP_DEFS[typeId].parts) {
+    const half: [number, number, number] =
+      part.kind === "box"
+        ? [part.size[0] / 2, part.size[1] / 2, part.size[2] / 2]
+        : [part.radius, part.length / 2, part.radius];
+    for (let axis = 0; axis < 3; axis++) {
+      min[axis] = Math.min(min[axis], part.offset[axis] - half[axis]);
+      max[axis] = Math.max(max[axis], part.offset[axis] + half[axis]);
+    }
+  }
+  return [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+}
+
 function buildPropGroup(def: PropDef, colorOverride: number | null = null): THREE.Group {
   const group = new THREE.Group();
   group.name = `prop_${def.id}`;
@@ -274,6 +296,22 @@ export class PropController {
       if (mesh.isMesh) meshes.push(mesh);
     });
     setBaseColor(meshes, hex);
+  }
+
+  /**
+   * 小物の拡大率を数値で設定する(寸法のcm入力用、2026-12-18)。
+   * 持たせ中・自由配置中のどちらでも使える。持たせ中はグループ原点(=握り位置)を中心に伸縮し、
+   * grip(位置・向き)には触れない。0や負の値はメッシュが潰れる/裏返るため下限で止める。
+   */
+  setScale(id: string, scale: [number, number, number]): void {
+    const instance = this.instances.find((i) => i.id === id);
+    if (!instance) return;
+    const MIN_SCALE = 0.001;
+    instance.object.scale.set(
+      Math.max(MIN_SCALE, scale[0]),
+      Math.max(MIN_SCALE, scale[1]),
+      Math.max(MIN_SCALE, scale[2]),
+    );
   }
 
   remove(id: string): void {

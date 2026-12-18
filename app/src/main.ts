@@ -55,6 +55,13 @@ import { LIMB_EFFECTORS } from "./posing/IkSolver";
 import { applyFingerPreset, captureFingerPose } from "./posing/FingerPoseApplier";
 import { ALL_FINGER_SUFFIXES } from "./config/fingerPresets";
 import { addCustomFingerPreset, removeCustomFingerPreset } from "./io/fingerPresetStorage";
+import {
+  ENVIRONMENT_FILE_KIND,
+  ENVIRONMENT_FORMAT_VERSION,
+  parseEnvironmentFile,
+  type EnvironmentCharacter,
+  type EnvironmentFile,
+} from "./io/environmentFile";
 
 /** localStorageの容量超過で保存できなかったときの案内(明示的なユーザー操作の保存で使う)。 */
 const STORAGE_FULL_MESSAGE =
@@ -521,10 +528,11 @@ async function main(): Promise<void> {
     activateSlot(getSlot(id));
   }
 
-  function addMannequinSlot(): void {
+  /** 追加したスロットのIDを返す(上限で追加できなければnull)。 */
+  function addMannequinSlot(): string | null {
     if (characterSlots.length >= MAX_CHARACTER_SLOTS) {
       showToast(`キャラクターは最大${MAX_CHARACTER_SLOTS}体までです。`);
-      return;
+      return null;
     }
     const character = buildMannequin();
     applySpawnPosition(character, characterSlots.length);
@@ -533,6 +541,7 @@ async function main(): Promise<void> {
     const id = `slot-${nextSlotSeq++}`;
     characterSlots.push({ id, character, kind: "mannequin", removable: true, bodyShape: DEFAULT_BODY_SHAPE });
     setActiveSlot(id);
+    return id;
   }
 
   // 読み込み中(パース完了前)のVRMの数。上限判定で「これから増える分」として数に含める。
@@ -541,10 +550,14 @@ async function main(): Promise<void> {
   // (2026-08-18検出。パースが長いほど窓が広がるため、巨大VRMほど踏みやすい)。
   let pendingVrmLoads = 0;
 
-  async function addVrmSlot(buffer: ArrayBuffer, filename: string): Promise<void> {
+  // 読み込んだVRMのファイル名(スロットID→名前)。「環境を保存」でVRMを選び直してもらう案内に使う。
+  const vrmFileNames = new Map<string, string>();
+
+  /** 追加したスロットのIDを返す(上限・読み込み失敗で追加できなければnull)。 */
+  async function addVrmSlot(buffer: ArrayBuffer, filename: string): Promise<string | null> {
     if (characterSlots.length + pendingVrmLoads >= MAX_CHARACTER_SLOTS) {
       showToast(`キャラクターは最大${MAX_CHARACTER_SLOTS}体までです。`);
-      return;
+      return null;
     }
     pendingVrmLoads++;
     // 巨大なVRM(60MB程度は珍しくない)はパースの間タブが無反応になるため、読み込み中であることを
@@ -557,7 +570,7 @@ async function main(): Promise<void> {
         loaded = await loadVrmCharacter(buffer);
       } catch (err) {
         showToast(`VRMの読み込みに失敗しました: ${err instanceof Error ? err.message : String(err)}`);
-        return;
+        return null;
       }
       // 位置の決定はpushの直前に行う(await後にcharacterSlots.lengthを読むため、予約カウンタと
       // 併せて逐次的に正しいindexになる)。
@@ -566,9 +579,11 @@ async function main(): Promise<void> {
       applyShadingMode(loaded, shadingMode);
       const id = `slot-${nextSlotSeq++}`;
       characterSlots.push({ id, character: loaded, kind: "vrm", removable: true, bodyShape: DEFAULT_BODY_SHAPE });
+      vrmFileNames.set(id, filename);
       const versionLabel = loaded.vrm.meta?.metaVersion === "0" ? "VRM 0.x" : loaded.vrm.meta?.metaVersion === "1" ? "VRM 1.0" : null;
       showToast(`VRMを追加しました: ${filename}${versionLabel ? ` (${versionLabel})` : ""}`);
       setActiveSlot(id);
+      return id;
     } finally {
       pendingVrmLoads--;
       if (pendingVrmLoads === 0) panel.setCharacterAddBusy(false);
@@ -584,6 +599,7 @@ async function main(): Promise<void> {
     sceneManager.scene.remove(slot.character.root);
     slot.character.dispose();
     characterSlots.splice(characterSlots.indexOf(slot), 1);
+    vrmFileNames.delete(id);
     if (activeSlotId === id) {
       activateSlot(characterSlots[0]);
     } else {
@@ -604,6 +620,128 @@ async function main(): Promise<void> {
 
   function setCharacterYRotationDeg(deg: number): void {
     activeCharacter.root.rotation.y = (deg * Math.PI) / 180;
+  }
+
+  // --- 環境の保存・読込(2026-12-18、ユーザー要望) ---
+  // 作業中のシーン全体(全キャラクター・小物・ライティング・表示設定・カメラ)を1ファイルにまとめる。
+  // 形式はio/environmentFile.ts。VRMはファイル名だけ記録し、読込時に選び直してもらう(選ばなければマネキンで代用)。
+  function captureEnvironment(): EnvironmentFile {
+    const vec3 = (v: THREE.Vector3): [number, number, number] => [v.x, v.y, v.z];
+    return {
+      kind: ENVIRONMENT_FILE_KIND,
+      formatVersion: ENVIRONMENT_FORMAT_VERSION,
+      savedAt: new Date().toISOString(),
+      activeSlotId,
+      characters: characterSlots.map((s) => ({
+        slotId: s.id,
+        kind: s.kind,
+        vrmFileName: s.kind === "vrm" ? vrmFileNames.get(s.id) : undefined,
+        visible: s.character.root.visible,
+        rootPosition: vec3(s.character.root.position),
+        rootRotationYDeg: getCharacterYRotationDeg(s.character),
+        matrixRootPosition: s.character.matrixRoot ? vec3(s.character.matrixRoot.position) : undefined,
+        pose: capturePose(s.character.bones),
+        bodyShape: s.bodyShape,
+      })),
+      props: propController.serialize(),
+      camera: sceneManager.getCameraState(),
+      display: panel.getDisplaySettings(),
+    };
+  }
+
+  /**
+   * 保存したキャラクター1体分を、指定スロットへ反映する。
+   * VRMの代わりにマネキンを置いた場合(種別が違う場合)は腰の位置を転写しない
+   * (Undo/Redo・ポーズ読込と同じ扱い。モデルごとに寸法が違うため)。
+   */
+  function applyEnvironmentCharacter(slot: CharacterSlot, saved: EnvironmentCharacter): void {
+    const character = slot.character;
+    character.root.position.set(...saved.rootPosition);
+    character.root.rotation.y = ((saved.rootRotationYDeg ?? 0) * Math.PI) / 180;
+    if (slot.kind === saved.kind && saved.matrixRootPosition && character.matrixRoot) {
+      character.matrixRoot.position.set(...saved.matrixRootPosition);
+    }
+    applyPose(character.bones, saved.pose, { applyHipsPosition: slot.kind === saved.kind });
+    applyBodyShapeParams(slot, slot.kind === "mannequin" ? (saved.bodyShape ?? DEFAULT_BODY_SHAPE) : DEFAULT_BODY_SHAPE);
+    character.root.visible = saved.visible !== false;
+  }
+
+  let isLoadingEnvironment = false;
+
+  async function loadEnvironment(env: EnvironmentFile): Promise<void> {
+    // 1) 追加したキャラクターをすべて外す(最初のマネキン=slot-1は削除不可のため残して使い回す)。
+    for (const slot of [...characterSlots]) {
+      if (slot.removable) removeCharacterSlot(slot.id);
+    }
+
+    // 2) 保存されていたキャラクターを並べ直す。最初のマネキンはslot-1へ、残りは追加する。
+    const idMap = new Map<string, string>(); // 保存時のスロットID → 今回のスロットID
+    const substitutedVrms: string[] = [];
+    let initialSlotUsed = false;
+    for (const saved of env.characters) {
+      let newId: string | null = null;
+      if (saved.kind === "mannequin" && !initialSlotUsed) {
+        initialSlotUsed = true;
+        newId = INITIAL_SLOT_ID;
+      } else if (saved.kind === "mannequin") {
+        newId = addMannequinSlot();
+      } else {
+        const name = saved.vrmFileName ?? "VRMファイル";
+        const pick = await showConfirmDialog(
+          `この環境ではVRM「${name}」を使っています。ファイルを選んでください。選ばない場合はマネキンで代用します。`,
+          "ファイルを選ぶ",
+          "マネキンで代用",
+        );
+        if (pick) {
+          const opened = await openBinaryFile(".vrm");
+          if (opened.ok) {
+            newId = await addVrmSlot(opened.file.buffer, opened.file.name);
+          } else if (opened.reason === "readError") {
+            showToast("ファイルを読み込めませんでした。マネキンで代用します。");
+          }
+        }
+        if (!newId) {
+          newId = addMannequinSlot();
+          if (newId) substitutedVrms.push(name);
+        }
+      }
+      if (!newId) continue; // 上限超過(通常の保存ファイルでは起きない)
+      idMap.set(saved.slotId, newId);
+      applyEnvironmentCharacter(getSlot(newId), saved);
+    }
+
+    // 3) 小物。持たせ先のスロットIDを今回のIDへ付け替えてから丸ごと復元する。
+    const props = env.props.map((p) => ({
+      ...p,
+      attachedCharacterId: p.attachedCharacterId ? (idMap.get(p.attachedCharacterId) ?? null) : null,
+    }));
+    propController.select(null);
+    propController.restore(
+      props,
+      characterSlots.map((s) => ({ id: s.id, character: s.character })),
+      INITIAL_SLOT_ID,
+    );
+
+    // 4) 表示設定・ライティング(表示モードは全キャラ・小物へ掛け直すため、キャラと小物を揃えた後に行う)。
+    panel.applyDisplaySettings(env.display);
+
+    // 5) 操作対象のキャラクターを戻す(IKハンドル・パネル表示・視線などもここで作り直される)。
+    activateSlot(getSlot(idMap.get(env.activeSlotId) ?? INITIAL_SLOT_ID));
+
+    // 6) カメラは最後(キャラ追加時の処理に動かされないように)。
+    sceneManager.applyCameraState(env.camera);
+    panel.setFocalLengthDisplay(env.camera.focalLength);
+
+    // キャラクターの追加・削除はUndoの対象外なので、読込前の履歴は巻き戻し先として成立しない。空にする。
+    history.clear();
+    panel.updateUndoRedoButtons(history.canUndo(), history.canRedo());
+    syncProps();
+
+    showToast(
+      substitutedVrms.length > 0
+        ? `環境を読み込みました。VRM(${substitutedVrms.join("、")})はマネキンで代用しています。`
+        : "環境を読み込みました。",
+    );
   }
 
   const callbacks: PanelCallbacks = {
@@ -737,6 +875,32 @@ async function main(): Promise<void> {
         panel.updateUndoRedoButtons(history.canUndo(), history.canRedo());
       } catch (err) {
         showToast(`ポーズファイルの読み込みに失敗しました: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    onSaveEnvironment() {
+      downloadTextFile(`environment_${Date.now()}.json`, JSON.stringify(captureEnvironment(), null, 2));
+    },
+    async onLoadEnvironment() {
+      if (isLoadingEnvironment) return;
+      isLoadingEnvironment = true;
+      try {
+        const opened = await openTextFile(".json,application/json");
+        if (!opened) return;
+        let env: EnvironmentFile;
+        try {
+          env = parseEnvironmentFile(JSON.parse(opened.text));
+        } catch (err) {
+          showToast(`環境ファイルの読み込みに失敗しました: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+        const proceed = await showConfirmDialog(
+          "今の作業内容(キャラクター・ポーズ・小物・表示設定・カメラ)は、読み込んだ環境で置き換わります。元に戻すことはできません。よろしいですか？",
+          "読み込む",
+        );
+        if (!proceed) return;
+        await loadEnvironment(env);
+      } finally {
+        isLoadingEnvironment = false;
       }
     },
     onExportPNG(transparent, cropToFrame) {
@@ -999,6 +1163,14 @@ async function main(): Promise<void> {
         showToast("シルエット表示中は色の変化が見えません。通常表示に戻すと反映されます。");
       }
     },
+    onSetPropScale(id, scale) {
+      // syncProps()(=小物パネルの再描画)は呼ばない。寸法欄はTabで次の欄へ移りながら続けて
+      // 入力されることが多く、再描画するとフォーカスが外れてしまうため(色の欄と同じ考え方)。
+      // 欄の表示はPropPanel側で更新済み。
+      history.beginChange();
+      propController.setScale(id, scale);
+      panel.updateUndoRedoButtons(history.canUndo(), history.canRedo());
+    },
   };
 
   const panel = new PanelUI(callbacks);
@@ -1062,6 +1234,8 @@ async function main(): Promise<void> {
       panel.updateUndoRedoButtons(history.canUndo(), history.canRedo());
     }
   });
+  // ギズモで拡大縮小している間、小物パネルの寸法欄(cm)を追従させる。
+  propController.transformControls.addEventListener("objectChange", () => panel.updatePropSizeDisplay());
 
   // 3Dビュー上で小物をクリック選択した際、パネル表示・表示モード・輪郭線対象を追従させる
   propController.onChange(() => {

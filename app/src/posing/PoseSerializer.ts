@@ -95,6 +95,10 @@ export function createPoseFile(
  */
 export function migratePoseFile(raw: unknown): PoseFile {
   if (typeof raw !== "object" || raw === null || !("pose" in raw)) {
+    // 「環境を保存」のファイル(io/environmentFile.tsのENVIRONMENT_FILE_KIND)を取り違えた場合は案内する。
+    if (typeof raw === "object" && raw !== null && (raw as { kind?: unknown }).kind === "oekaki-manekin-environment") {
+      throw new Error("これは環境ファイルです。「環境を読込」から読み込んでください");
+    }
     throw new Error("ポーズファイルの形式が正しくありません");
   }
   const obj = raw as { formatVersion?: unknown; pose?: unknown; props?: unknown; bodyShape?: unknown };
