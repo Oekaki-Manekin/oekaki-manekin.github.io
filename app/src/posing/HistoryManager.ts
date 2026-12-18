@@ -37,6 +37,12 @@ export class HistoryManager<T> {
     this.applySnapshot(next);
   }
 
+  /** 履歴を空にする(環境の読み込みのように、巻き戻し先のシーン構成ごと置き換わる操作の後に使う)。 */
+  clear(): void {
+    this.undoStack = [];
+    this.redoStack = [];
+  }
+
   canUndo(): boolean {
     return this.undoStack.length > 0;
   }

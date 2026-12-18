@@ -1,6 +1,6 @@
 import { PROP_DEFS, PROP_ORDER, type PropTypeId } from "../config/propDefs";
 import type { Side } from "../config/boneDefs";
-import type { PropInstance, GizmoMode } from "../posing/PropController";
+import { getPropBaseSizeMeters, type PropInstance, type GizmoMode } from "../posing/PropController";
 
 export interface PropPanelCallbacks {
   onAddProp(typeId: PropTypeId): void;
@@ -11,6 +11,16 @@ export interface PropPanelCallbacks {
   onSetGizmoMode(mode: GizmoMode): void;
   /** "#rrggbb"形式のカラーピッカー値。小物の全パーツへ一括適用する。ドラッグ中も逐次呼ばれる。 */
   onSetPropColor(id: string, hexString: string): void;
+  /** 寸法(cm)の確定値から求めた拡大率。入力確定(change)ごとに1回呼ばれる=Undo1回分。 */
+  onSetPropScale(id: string, scale: [number, number, number]): void;
+}
+
+const SIZE_AXES: { label: string }[] = [{ label: "幅 cm" }, { label: "高さ cm" }, { label: "奥行 cm" }];
+/** 入力できる最小寸法(cm)。0以下はメッシュが潰れる/裏返るため受け付けない。 */
+const MIN_SIZE_CM = 0.1;
+
+function formatCm(value: number): string {
+  return value.toFixed(1);
 }
 
 const GIZMO_MODES: { mode: GizmoMode; label: string }[] = [
@@ -25,6 +35,10 @@ export class PropPanel {
   private typeSelect: HTMLSelectElement;
   private listEl: HTMLElement;
   private actionsEl: HTMLElement;
+  /** 寸法欄の「比率を固定」。小物を選び直しても保持する(既定ON)。 */
+  private lockSizeRatio = true;
+  /** 表示中の寸法欄(選択中の小物が無ければnull)。ギズモの拡大縮小に追従させるために保持する。 */
+  private sizeFields: { instance: PropInstance; inputs: HTMLInputElement[] } | null = null;
 
   constructor(private callbacks: PropPanelCallbacks) {
     this.element = document.createElement("div");
@@ -97,6 +111,7 @@ export class PropPanel {
 
   private renderActions(selected: PropInstance | null, gizmoMode: GizmoMode): void {
     this.actionsEl.replaceChildren();
+    this.sizeFields = null;
     if (!selected) return;
 
     // 色は持たせ中・自由配置中どちらでも変更できるようにする(2026-07-27、ユーザー要望)。
@@ -115,6 +130,10 @@ export class PropPanel {
     colorRow.appendChild(colorLabelText);
     colorRow.appendChild(colorInput);
     this.actionsEl.appendChild(colorRow);
+
+    // 寸法(cm)の数値入力(2026-12-18、ユーザー要望)。ギズモの拡大縮小とは別に実寸で指定できる。
+    // 持たせ中でも使える(ギズモは自由配置中しか出ないため、持たせた小物のサイズはここでしか変えられない)。
+    this.renderSizeFields(selected);
 
     if (selected.attachedTo) {
       const row = document.createElement("div");
@@ -158,5 +177,96 @@ export class PropPanel {
       gizmoRow.appendChild(btn);
     }
     this.actionsEl.appendChild(gizmoRow);
+  }
+
+  /** 選択中の小物の現在の実寸(cm、[幅, 高さ, 奥行])。拡大率×拡大率1のときの外形寸法。 */
+  private currentSizeCm(instance: PropInstance): [number, number, number] {
+    const base = getPropBaseSizeMeters(instance.typeId);
+    const s = instance.object.scale;
+    return [base[0] * s.x * 100, base[1] * s.y * 100, base[2] * s.z * 100];
+  }
+
+  private renderSizeFields(selected: PropInstance): void {
+    const title = document.createElement("div");
+    title.className = "joint-list__group-title";
+    title.textContent = "寸法";
+    this.actionsEl.appendChild(title);
+
+    const row = document.createElement("div");
+    row.className = "inspector__row";
+    const inputs: HTMLInputElement[] = [];
+    const current = this.currentSizeCm(selected);
+    SIZE_AXES.forEach(({ label }, axis) => {
+      const wrap = document.createElement("label");
+      wrap.className = "inspector__field";
+      const span = document.createElement("span");
+      span.textContent = label;
+      const input = document.createElement("input");
+      input.type = "number";
+      input.step = "0.1";
+      input.min = String(MIN_SIZE_CM);
+      input.value = formatCm(current[axis]);
+      // inputではなくchange(Enter・フォーカス移動・スピンボタンで確定)で反映する。
+      // 打鍵途中の「1」「12」のような中間値でモデルが跳ねず、Undoも確定1回につき1回分になる。
+      input.addEventListener("change", () => this.commitSize(selected, axis, inputs));
+      wrap.appendChild(span);
+      wrap.appendChild(input);
+      row.appendChild(wrap);
+      inputs.push(input);
+    });
+    this.actionsEl.appendChild(row);
+
+    const lockLabel = document.createElement("label");
+    lockLabel.className = "checkbox-row";
+    const lockCheckbox = document.createElement("input");
+    lockCheckbox.type = "checkbox";
+    lockCheckbox.checked = this.lockSizeRatio;
+    lockCheckbox.addEventListener("change", () => {
+      this.lockSizeRatio = lockCheckbox.checked;
+    });
+    lockLabel.appendChild(lockCheckbox);
+    lockLabel.appendChild(document.createTextNode("比率を固定"));
+    this.actionsEl.appendChild(lockLabel);
+
+    this.sizeFields = { instance: selected, inputs };
+  }
+
+  private commitSize(selected: PropInstance, changedAxis: number, inputs: HTMLInputElement[]): void {
+    const before = this.currentSizeCm(selected);
+    const typed = Number(inputs[changedAxis].value);
+    if (!Number.isFinite(typed) || typed < MIN_SIZE_CM) {
+      // 不正値・下限未満は受け付けず、表示を現在値へ戻す(黙って0に潰すと小物が消えて見えるため)。
+      inputs[changedAxis].value = formatCm(before[changedAxis]);
+      return;
+    }
+    const next: [number, number, number] = [...before];
+    if (this.lockSizeRatio && before[changedAxis] > 0) {
+      const factor = typed / before[changedAxis];
+      for (let axis = 0; axis < 3; axis++) next[axis] = before[axis] * factor;
+    } else {
+      next[changedAxis] = typed;
+    }
+    const base = getPropBaseSizeMeters(selected.typeId);
+    const scale: [number, number, number] = [
+      next[0] / 100 / base[0],
+      next[1] / 100 / base[1],
+      next[2] / 100 / base[2],
+    ];
+    this.callbacks.onSetPropScale(selected.id, scale);
+    this.updateSizeDisplay();
+  }
+
+  /**
+   * 寸法欄の表示を小物の現在の拡大率に合わせ直す(ギズモで拡大縮小した直後・Undo後など)。
+   * 入力中の欄(フォーカスがある欄)は書き換えない(打鍵中の値が消えるため)。
+   */
+  updateSizeDisplay(): void {
+    if (!this.sizeFields) return;
+    const { instance, inputs } = this.sizeFields;
+    const current = this.currentSizeCm(instance);
+    inputs.forEach((input, axis) => {
+      if (document.activeElement === input) return;
+      input.value = formatCm(current[axis]);
+    });
   }
 }
