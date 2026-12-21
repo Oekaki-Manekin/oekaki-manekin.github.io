@@ -3,6 +3,7 @@ import type { BodyShapeParams } from "../config/bodyShapeDefs";
 import type { CameraState } from "../scene/SceneManager";
 import type { ShadingMode } from "../scene/DisplayModeMaterials";
 import type { CanvasFramePresetId } from "../ui/CanvasFrameOverlay";
+import type { ImageLayerData, ImageLayerSlot } from "../ui/ImageLayerOverlay";
 
 // 「環境を保存」(2026-12-18、ユーザー要望)のファイル形式。
 // ポーズファイル(PoseSerializer.ts、1キャラクター分)とは別に、作業中のシーン全体
@@ -68,10 +69,27 @@ export interface EnvironmentFile {
   props: PropInstanceData[];
   camera: CameraState;
   display: EnvironmentDisplaySettings;
+  /**
+   * 画像レイヤー(2026-12-21)。画像本体をdataURLで埋め込む(読み込めば元どおりになるように)。
+   * これより前のファイルには存在しない=画像なし。形式番号は上げない(足しただけで、旧アプリは無視して読めるため)。
+   */
+  imageLayers?: Partial<Record<ImageLayerSlot, ImageLayerData | null>>;
 }
 
 function isVec3(v: unknown): v is [number, number, number] {
   return Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === "number" && Number.isFinite(n));
+}
+
+/** 画像レイヤー1枚分として使えるか。壊れたものは読み飛ばす(環境全体の読み込みは止めない)。 */
+function parseImageLayer(v: unknown): ImageLayerData | null {
+  if (typeof v !== "object" || v === null) return null;
+  const o = v as Partial<ImageLayerData>;
+  if (typeof o.dataUrl !== "string" || !o.dataUrl.startsWith("data:image/")) return null;
+  return {
+    dataUrl: o.dataUrl,
+    fileName: typeof o.fileName === "string" ? o.fileName : "画像",
+    opacity: typeof o.opacity === "number" && Number.isFinite(o.opacity) ? o.opacity : 1,
+  };
 }
 
 /**
@@ -123,5 +141,9 @@ export function parseEnvironmentFile(raw: unknown): EnvironmentFile {
     props: Array.isArray(obj.props) ? obj.props : [],
     camera,
     display: (typeof obj.display === "object" && obj.display !== null ? obj.display : {}) as EnvironmentDisplaySettings,
+    imageLayers: {
+      front: parseImageLayer(obj.imageLayers?.front),
+      back: parseImageLayer(obj.imageLayers?.back),
+    },
   };
 }

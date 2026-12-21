@@ -230,7 +230,13 @@ export class SceneManager {
   private grayscalePass: ShaderPass;
   private grayscaleEnabled = false;
   private backgroundColor = new THREE.Color(0x2b2b30);
-  private backgroundTransparent = false;
+  /**
+   * 背面の画像レイヤー(下絵)を表示中か(2026-12-21)。表示中は3Dを透過で描き、背景色はビューポート要素の
+   * CSS背景で出す(その間に下絵の<img>を挟むため。ImageLayerOverlay参照)。
+   */
+  private backdropActive = false;
+  /** PNG書き出し中だけ背景の透過/不透過を強制する値。nullなら通常表示(backdropActiveに従う)。 */
+  private exportBackgroundOverride: boolean | null = null;
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -480,18 +486,34 @@ export class SceneManager {
     this.setFocalLength(state.focalLength);
   }
 
-  setBackgroundTransparent(transparent: boolean): void {
-    this.backgroundTransparent = transparent;
-    this.scene.background = transparent ? null : this.backgroundColor;
-    this.renderer.setClearAlpha(transparent ? 0 : 1);
+  /**
+   * PNG書き出し中の背景を指定する(true=透過、false=背景色で塗る)。書き出し後はnullで通常表示へ戻す。
+   * 下絵の表示中は通常表示が透過なので、「書き出し後はfalseへ戻す」では下絵が隠れてしまう。
+   * そのため値を直接書き込まず、通常表示の状態(backdropActive)とは別の上書き値として持つ。
+   */
+  setExportBackground(transparent: boolean | null): void {
+    this.exportBackgroundOverride = transparent;
+    this.applyBackground();
   }
 
-  /** 背景色を変更する(カラーピッカー用)。透過表示中は色だけ保持し、透過解除時に反映する。 */
+  /** 背面の画像レイヤー(下絵)の表示状態を伝える(ImageLayerOverlayから呼ぶ)。 */
+  setBackdropActive(active: boolean): void {
+    this.backdropActive = active;
+    this.applyBackground();
+  }
+
+  /** 背景色を変更する(カラーピッカー用)。 */
   setBackgroundColor(hex: number): void {
     this.backgroundColor.setHex(hex);
-    if (!this.backgroundTransparent) {
-      this.scene.background = this.backgroundColor;
-    }
+    this.applyBackground();
+  }
+
+  /** 背景の透過状態と、下絵表示中のビューポート背景色を、状態から毎回まとめて決め直す。 */
+  private applyBackground(): void {
+    const transparent = this.exportBackgroundOverride ?? this.backdropActive;
+    this.scene.background = transparent ? null : this.backgroundColor;
+    this.renderer.setClearAlpha(transparent ? 0 : 1);
+    this.container.style.backgroundColor = this.backdropActive ? `#${this.backgroundColor.getHexString()}` : "";
   }
 
   getBackgroundColor(): THREE.Color {

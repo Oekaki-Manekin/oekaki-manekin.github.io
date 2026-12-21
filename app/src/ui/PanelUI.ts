@@ -13,6 +13,12 @@ import { PropPanel, type PropPanelCallbacks } from "./PropPanel";
 import type { PropInstance, GizmoMode } from "../posing/PropController";
 import { storage } from "../io/platform";
 import type { EnvironmentDisplaySettings } from "../io/environmentFile";
+import type { ImageLayerSlot } from "./ImageLayerOverlay";
+
+const IMAGE_LAYER_LABELS: Record<ImageLayerSlot, { title: string; hint: string }> = {
+  front: { title: "前面の画像(UI枠など)", hint: "3Dの上に重ねます。読み込むとキャンバス枠が画像の縦横比になります" },
+  back: { title: "背面の画像(下絵など)", hint: "3Dの後ろ(背景色の代わり)に敷きます" },
+};
 import { LOCKED_TOOLTIP, SECTION_NOTES, sectionState, type SectionKey } from "../config/featureFlags";
 import {
   BUILD_LABELS,
@@ -62,6 +68,11 @@ export interface PanelCallbacks extends FingerPanelCallbacks, PoseLibraryCallbac
   onCanvasFramePresetChange(id: CanvasFramePresetId): void;
   onCanvasFrameSwapToggle(swapped: boolean): void;
   onCanvasFrameCustomRatioChange(width: number, height: number): void;
+  // --- 画像レイヤー(2026-12-21) ---
+  onLoadImageLayer(slot: ImageLayerSlot): void;
+  onRemoveImageLayer(slot: ImageLayerSlot): void;
+  /** 0〜1。スライダー操作中も逐次呼ばれる。 */
+  onImageLayerOpacityChange(slot: ImageLayerSlot, opacity: number): void;
   onCameraPreset(id: string): void;
   onFocalLengthChange(mm: number): void;
   onSavePose(): void;
@@ -235,6 +246,13 @@ export class PanelUI {
   private poseLibraryPanel!: PoseLibraryPanel;
   private savedCameraPanel!: SavedCameraPanel;
   private propPanel!: PropPanel;
+  /** 画像レイヤーの欄(ファイル名表示・外すボタン・不透明度スライダー)。 */
+  private imageLayerControls = new Map<
+    ImageLayerSlot,
+    { status: HTMLElement; removeBtn: HTMLButtonElement; opacity: HTMLInputElement; opacityLabel: HTMLElement }
+  >();
+  /** PNG書き出しに画像レイヤーを含めるか(既定OFF、2026-12-21)。 */
+  private exportImageCheckboxes = new Map<ImageLayerSlot, HTMLInputElement>();
   // 「環境を保存」で読み書きする表示設定の入力欄(コンストラクタ内のローカル変数だったものを参照だけ保持)。
   private displayInputs!: {
     outline: HTMLInputElement;
@@ -601,6 +619,10 @@ export class PanelUI {
     customOpt.value = "custom";
     customOpt.textContent = "カスタム";
     frameRatioSelect.appendChild(customOpt);
+    const imageOpt = document.createElement("option");
+    imageOpt.value = "image";
+    imageOpt.textContent = "前面の画像に合わせる";
+    frameRatioSelect.appendChild(imageOpt);
     frameRatioSelect.value = "b5";
     frameRatioRow.appendChild(frameRatioSelect);
 
@@ -645,6 +667,60 @@ export class PanelUI {
       frameCustomRow.style.display = id === "custom" ? "flex" : "none";
       callbacks.onCanvasFramePresetChange(id);
     });
+
+    // 画像レイヤー(2026-12-21、ユーザー要望)。画面に固定の画像を前面・背面に1枚ずつ置ける。
+    for (const slot of ["front", "back"] as const) {
+      const { title, hint } = IMAGE_LAYER_LABELS[slot];
+      const layerTitle = document.createElement("div");
+      layerTitle.className = "joint-list__group-title";
+      layerTitle.textContent = title;
+      layerTitle.title = hint;
+      cam.body.appendChild(layerTitle);
+
+      const btnRow = document.createElement("div");
+      btnRow.className = "button-row";
+      const loadImgBtn = document.createElement("button");
+      loadImgBtn.type = "button";
+      loadImgBtn.textContent = "画像を読込";
+      loadImgBtn.title = `${hint}(PNG・JPG・WebP)`;
+      loadImgBtn.addEventListener("click", () => callbacks.onLoadImageLayer(slot));
+      const removeImgBtn = document.createElement("button");
+      removeImgBtn.type = "button";
+      removeImgBtn.textContent = "外す";
+      removeImgBtn.disabled = true;
+      removeImgBtn.addEventListener("click", () => callbacks.onRemoveImageLayer(slot));
+      btnRow.appendChild(loadImgBtn);
+      btnRow.appendChild(removeImgBtn);
+      cam.body.appendChild(btnRow);
+
+      const status = document.createElement("div");
+      status.className = "model-status";
+      status.textContent = "画像なし";
+      cam.body.appendChild(status);
+
+      const opacityRow = document.createElement("div");
+      opacityRow.className = "slider-row";
+      const opacityText = document.createElement("span");
+      opacityText.textContent = "不透明度";
+      const opacityInput = document.createElement("input");
+      opacityInput.type = "range";
+      opacityInput.min = "0";
+      opacityInput.max = "100";
+      opacityInput.value = "100";
+      const opacityLabel = document.createElement("span");
+      opacityLabel.className = "slider-row__value";
+      opacityLabel.textContent = "100%";
+      opacityInput.addEventListener("input", () => {
+        opacityLabel.textContent = `${opacityInput.value}%`;
+        callbacks.onImageLayerOpacityChange(slot, Number(opacityInput.value) / 100);
+      });
+      opacityRow.appendChild(opacityText);
+      opacityRow.appendChild(opacityInput);
+      opacityRow.appendChild(opacityLabel);
+      cam.body.appendChild(opacityRow);
+
+      this.imageLayerControls.set(slot, { status, removeBtn: removeImgBtn, opacity: opacityInput, opacityLabel });
+    }
 
     const camSavedTitle = document.createElement("div");
     camSavedTitle.className = "joint-list__group-title";
@@ -924,6 +1000,22 @@ export class PanelUI {
     cropLabel.appendChild(this.cropToFrameCheckbox);
     cropLabel.appendChild(document.createTextNode("キャンバス枠内だけを書き出す"));
     ioSec.body.appendChild(cropLabel);
+
+    // 画像レイヤーを書き出しに含めるか(2026-12-21、ユーザー判断で前面・背面とも既定OFF)。
+    // 画像レイヤーは合わせるための目安として使うことが多く、資料に混ざると困るため。
+    for (const [slot, text] of [
+      ["front", "前面の画像も書き出しに含める"],
+      ["back", "背面の画像も書き出しに含める"],
+    ] as const) {
+      const label = document.createElement("label");
+      label.className = "checkbox-row";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      label.appendChild(checkbox);
+      label.appendChild(document.createTextNode(text));
+      ioSec.body.appendChild(label);
+      this.exportImageCheckboxes.set(slot, checkbox);
+    }
 
     this.exportBtn = document.createElement("button");
     this.exportBtn.type = "button";
@@ -1213,6 +1305,43 @@ export class PanelUI {
     setValue(this.lightElevationInput, String(s.light.elevationDeg), "input");
     setChecked(d.lightMarker, s.light.markerVisible);
     setChecked(d.shadow, s.light.shadow);
+  }
+
+  /** 画像レイヤーの欄の表示を合わせる(読込・外す・環境の読込のあと)。opacityは0〜1。 */
+  setImageLayerState(slot: ImageLayerSlot, fileName: string | null, opacity: number): void {
+    const c = this.imageLayerControls.get(slot);
+    if (!c) return;
+    c.status.textContent = fileName ? `読込中の画像: ${fileName}` : "画像なし";
+    c.removeBtn.disabled = !fileName;
+    const percent = Math.round(opacity * 100);
+    c.opacity.value = String(percent);
+    c.opacityLabel.textContent = `${percent}%`;
+  }
+
+  /** PNG書き出しに画像レイヤーを含めるか(書き出しの各チェック)。 */
+  getExportImageInclusion(): Record<ImageLayerSlot, boolean> {
+    return {
+      front: this.exportImageCheckboxes.get("front")?.checked ?? false,
+      back: this.exportImageCheckboxes.get("back")?.checked ?? false,
+    };
+  }
+
+  /**
+   * キャンバス枠を「前面の画像に合わせる」にして表示する(前面の画像を読み込んだとき)。
+   * 入力欄に値を入れて同じイベントを発火させ、反映はユーザー操作と同じ経路に任せる。
+   */
+  showCanvasFrameForImage(): void {
+    const d = this.displayInputs;
+    d.framePreset.value = "image";
+    d.framePreset.dispatchEvent(new Event("change"));
+    if (d.frameSwapped.checked) {
+      d.frameSwapped.checked = false;
+      d.frameSwapped.dispatchEvent(new Event("change"));
+    }
+    if (!d.frameVisible.checked) {
+      d.frameVisible.checked = true;
+      d.frameVisible.dispatchEvent(new Event("change"));
+    }
   }
 
   /** 小物の寸法欄(cm)を現在の拡大率に合わせ直す(ギズモの拡大縮小に追従させる)。 */

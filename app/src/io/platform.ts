@@ -83,6 +83,16 @@ export function openBinaryFile(accept: string): Promise<OpenBinaryResult> {
   });
 }
 
+/** 読み込んだファイルの中身をdataURL("data:<mime>;base64,...")にする(画像レイヤーの表示・環境ファイルへの埋め込み用)。 */
+export function arrayBufferToDataUrl(buffer: ArrayBuffer, mime: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error ?? new Error("dataURLへの変換に失敗しました"));
+    reader.readAsDataURL(new Blob([buffer], { type: mime }));
+  });
+}
+
 export const storage = {
   get(key: string): string | null {
     try {

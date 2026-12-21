@@ -23,8 +23,9 @@ import {
   type PropInstanceData,
 } from "./posing/PoseSerializer";
 import { applyPosePartial, boneSetForParts, type PosePart } from "./posing/PoseBlend";
-import { downloadTextFile, openTextFile, openBinaryFile } from "./io/platform";
-import { exportViewportPNG, exportMultiAnglePNG, type ExportCropRect } from "./io/pngExporter";
+import { downloadTextFile, openTextFile, openBinaryFile, arrayBufferToDataUrl } from "./io/platform";
+import { exportViewportPNG, exportMultiAnglePNG, type ExportCropRect, type ExportImageLayers } from "./io/pngExporter";
+import { ImageLayerOverlay, IMAGE_LAYER_SLOTS, guessImageMime } from "./ui/ImageLayerOverlay";
 import { renderPoseThumbnail } from "./io/thumbnailRenderer";
 import { POSE_LIBRARY_FORMAT_VERSION, type PoseLibraryFile } from "./io/poseLibraryStorage";
 import { addSavedCamera, removeSavedCamera, type SavedCameraView } from "./io/savedCameraStorage";
@@ -76,6 +77,12 @@ async function main(): Promise<void> {
 
   const sceneManager = new SceneManager(viewport);
   const canvasFrame = new CanvasFrameOverlay(viewport);
+  // 画像レイヤー(2026-12-21)。前面の<img>は3Dキャンバスの直後=作画枠の暗幕などの補助表示より下に入る。
+  const imageLayers = new ImageLayerOverlay(viewport, sceneManager.renderer.domElement, canvasFrame, (active) =>
+    sceneManager.setBackdropActive(active),
+  );
+  // 画像はブラウザ内の自動保存に入らないことを、最初に画像を読み込んだときに1度だけ伝える。
+  let imageLayerNoticeShown = false;
   const eyeLevelLine = new EyeLevelLine(viewport);
   const groundContactIndicator = new GroundContactIndicator(viewport);
   const ikCoordLabel = new GizmoCoordinateLabel(viewport);
@@ -439,6 +446,7 @@ async function main(): Promise<void> {
       objects.push(...getBodyMeshes(slot.character));
     }
     for (const instance of propController.list()) {
+      if (instance.hidden) continue; // 非表示の小物も「いない扱い」
       if (instance.attachedCharacterId && visibleSlotIds.has(instance.attachedCharacterId)) {
         objects.push(instance.object);
       }
@@ -455,7 +463,7 @@ async function main(): Promise<void> {
   function activeCharacterFramingTargets(): THREE.Object3D[] {
     const objects: THREE.Object3D[] = [...getBodyMeshes(activeCharacter)];
     for (const instance of propController.list()) {
-      if (instance.attachedCharacterId === activeSlotId) objects.push(instance.object);
+      if (instance.attachedCharacterId === activeSlotId && !instance.hidden) objects.push(instance.object);
     }
     return objects;
   }
@@ -646,6 +654,10 @@ async function main(): Promise<void> {
       props: propController.serialize(),
       camera: sceneManager.getCameraState(),
       display: panel.getDisplaySettings(),
+      imageLayers: {
+        front: imageLayers.getData("front"),
+        back: imageLayers.getData("back"),
+      },
     };
   }
 
@@ -667,6 +679,29 @@ async function main(): Promise<void> {
   }
 
   let isLoadingEnvironment = false;
+
+  // --- 画像レイヤー(2026-12-21) ---
+  /** 書き出しの「前面/背面の画像も含める」に従って、合成する画像を集める。 */
+  function exportImageLayers(): ExportImageLayers {
+    return imageLayers.getExportDraws(sceneManager.renderer.domElement, panel.getExportImageInclusion());
+  }
+
+  /** 作画枠を前面の画像の縦横比に合わせて表示する(前面の画像を読み込んだとき)。 */
+  function fitCanvasFrameToFrontImage(): void {
+    const size = imageLayers.getNaturalSize("front");
+    if (!size) return;
+    canvasFrame.setImageRatio(size.width, size.height);
+    panel.showCanvasFrameForImage();
+    imageLayers.updateLayout();
+  }
+
+  /** 画像レイヤーの欄の表示(ファイル名・外す・不透明度)を現在の状態に合わせる。 */
+  function afterImageLayerChange(): void {
+    for (const slot of IMAGE_LAYER_SLOTS) {
+      panel.setImageLayerState(slot, imageLayers.getData(slot)?.fileName ?? null, imageLayers.getOpacity(slot));
+    }
+    imageLayers.updateLayout();
+  }
 
   async function loadEnvironment(env: EnvironmentFile): Promise<void> {
     // 1) 追加したキャラクターをすべて外す(最初のマネキン=slot-1は削除不可のため残して使い回す)。
@@ -722,13 +757,30 @@ async function main(): Promise<void> {
       INITIAL_SLOT_ID,
     );
 
-    // 4) 表示設定・ライティング(表示モードは全キャラ・小物へ掛け直すため、キャラと小物を揃えた後に行う)。
-    panel.applyDisplaySettings(env.display);
+    // 4) 画像レイヤー。今の画像は外し、保存されていた画像があれば置き直す(無い環境なら画像なしになる)。
+    //    作画枠の「前面の画像に合わせる」が比率を使うため、表示設定より先に行う。
+    let failedImages = 0;
+    for (const slot of IMAGE_LAYER_SLOTS) {
+      imageLayers.clear(slot);
+      const saved = env.imageLayers?.[slot];
+      if (saved) {
+        if (await imageLayers.setImage(slot, saved)) continue;
+        failedImages++;
+      }
+      imageLayers.setOpacity(slot, saved?.opacity ?? 1);
+    }
+    const frontSize = imageLayers.getNaturalSize("front");
+    if (frontSize) canvasFrame.setImageRatio(frontSize.width, frontSize.height);
+    afterImageLayerChange();
 
-    // 5) 操作対象のキャラクターを戻す(IKハンドル・パネル表示・視線などもここで作り直される)。
+    // 5) 表示設定・ライティング(表示モードは全キャラ・小物へ掛け直すため、キャラと小物を揃えた後に行う)。
+    panel.applyDisplaySettings(env.display);
+    imageLayers.updateLayout();
+
+    // 6) 操作対象のキャラクターを戻す(IKハンドル・パネル表示・視線などもここで作り直される)。
     activateSlot(getSlot(idMap.get(env.activeSlotId) ?? INITIAL_SLOT_ID));
 
-    // 6) カメラは最後(キャラ追加時の処理に動かされないように)。
+    // 7) カメラは最後(キャラ追加時の処理に動かされないように)。
     sceneManager.applyCameraState(env.camera);
     panel.setFocalLengthDisplay(env.camera.focalLength);
 
@@ -737,11 +789,10 @@ async function main(): Promise<void> {
     panel.updateUndoRedoButtons(history.canUndo(), history.canRedo());
     syncProps();
 
-    showToast(
-      substitutedVrms.length > 0
-        ? `環境を読み込みました。VRM(${substitutedVrms.join("、")})はマネキンで代用しています。`
-        : "環境を読み込みました。",
-    );
+    const notes: string[] = [];
+    if (substitutedVrms.length > 0) notes.push(`VRM(${substitutedVrms.join("、")})はマネキンで代用しています。`);
+    if (failedImages > 0) notes.push("画像レイヤーの一部を表示できませんでした。");
+    showToast(`環境を読み込みました。${notes.join("")}`);
   }
 
   const callbacks: PanelCallbacks = {
@@ -828,17 +879,22 @@ async function main(): Promise<void> {
       sceneManager.setGrayscaleEnabled(mode === "grayscale");
       sceneManager.setToonLightingEnabled(mode === "toon");
     },
+    // 画像レイヤーは作画枠の中に収めるので、枠が変わるたびに置き直す。
     onCanvasFrameToggle(visible) {
       canvasFrame.setVisible(visible);
+      imageLayers.updateLayout();
     },
     onCanvasFramePresetChange(id) {
       canvasFrame.setPreset(id);
+      imageLayers.updateLayout();
     },
     onCanvasFrameSwapToggle(swapped) {
       canvasFrame.setSwapped(swapped);
+      imageLayers.updateLayout();
     },
     onCanvasFrameCustomRatioChange(width, height) {
       canvasFrame.setCustomRatio(width, height);
+      imageLayers.updateLayout();
     },
     onCameraPreset(id) {
       const preset = CAMERA_PRESETS.find((p) => p.id === id);
@@ -906,7 +962,7 @@ async function main(): Promise<void> {
     onExportPNG(transparent, cropToFrame) {
       void runExclusiveExport(() => {
         const cropRect = cropToFrame ? canvasFrame.getExportPixelRect(sceneManager.renderer.domElement) : null;
-        return exportViewportPNG(sceneManager, transparent, cropRect);
+        return exportViewportPNG(sceneManager, transparent, cropRect, exportImageLayers());
       });
     },
     onExportMultiAnglePNG(transparent, cropToFrame, includeTop) {
@@ -930,7 +986,15 @@ async function main(): Promise<void> {
         // 注視点(バウンディングボックス中心)・全方向で揃えるカメラ距離はexportMultiAnglePNG側で
         // 算出する(2026-08-03、ユーザー報告: 前後と左右で書き出し画像のモデルの大きさが揃わない)。
         const targets = activeCharacterFramingTargets();
-        await exportMultiAnglePNG(sceneManager, transparent, cropRect, includeTop, targets, { viewportFraction });
+        await exportMultiAnglePNG(
+          sceneManager,
+          transparent,
+          cropRect,
+          includeTop,
+          targets,
+          { viewportFraction },
+          exportImageLayers(),
+        );
       });
     },
     onSaveCameraView(name) {
@@ -1170,6 +1234,50 @@ async function main(): Promise<void> {
       history.beginChange();
       propController.setScale(id, scale);
       panel.updateUndoRedoButtons(history.canUndo(), history.canRedo());
+    },
+    onSetPropHidden(id, hidden) {
+      history.beginChange();
+      propController.setHidden(id, hidden);
+      syncProps();
+      panel.updateUndoRedoButtons(history.canUndo(), history.canRedo());
+    },
+    onSetPropLocked(id, locked) {
+      history.beginChange();
+      propController.setLocked(id, locked);
+      syncProps();
+      panel.updateUndoRedoButtons(history.canUndo(), history.canRedo());
+    },
+    // --- 画像レイヤー ---
+    async onLoadImageLayer(slot) {
+      const opened = await openBinaryFile("image/png,image/jpeg,image/webp");
+      if (!opened.ok) {
+        if (opened.reason === "readError") showToast("画像ファイルを読み込めませんでした。");
+        return;
+      }
+      const mime = guessImageMime(opened.file.name);
+      if (!mime) {
+        showToast("PNG・JPG・WebPの画像を選んでください。");
+        return;
+      }
+      const dataUrl = await arrayBufferToDataUrl(opened.file.buffer, mime);
+      const ok = await imageLayers.setImage(slot, { dataUrl, fileName: opened.file.name, opacity: imageLayers.getOpacity(slot) });
+      if (!ok) {
+        showToast("画像を表示できませんでした。ファイルが壊れていないか確認してください。");
+        return;
+      }
+      if (slot === "front") fitCanvasFrameToFrontImage();
+      afterImageLayerChange();
+      if (!imageLayerNoticeShown) {
+        imageLayerNoticeShown = true;
+        showToast("画像はブラウザ内の自動保存には含まれません。残したいときは「環境を保存」してください。");
+      }
+    },
+    onRemoveImageLayer(slot) {
+      imageLayers.clear(slot);
+      afterImageLayerChange();
+    },
+    onImageLayerOpacityChange(slot, opacity) {
+      imageLayers.setOpacity(slot, opacity);
     },
   };
 

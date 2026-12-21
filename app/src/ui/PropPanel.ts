@@ -13,6 +13,10 @@ export interface PropPanelCallbacks {
   onSetPropColor(id: string, hexString: string): void;
   /** 寸法(cm)の確定値から求めた拡大率。入力確定(change)ごとに1回呼ばれる=Undo1回分。 */
   onSetPropScale(id: string, scale: [number, number, number]): void;
+  /** 表示/非表示の切替(一覧の👁ボタン)。 */
+  onSetPropHidden(id: string, hidden: boolean): void;
+  /** ロックの切替(一覧の🔒ボタン)。 */
+  onSetPropLocked(id: string, locked: boolean): void;
 }
 
 const SIZE_AXES: { label: string }[] = [{ label: "幅 cm" }, { label: "高さ cm" }, { label: "奥行 cm" }];
@@ -94,6 +98,26 @@ export class PropPanel {
         selectBtn.addEventListener("click", () => this.callbacks.onSelectProp(instance.id));
         row.appendChild(selectBtn);
 
+        // 表示/非表示・ロック(2026-12-21、ユーザー要望)。押すたびに切り替わるトグル。
+        // 状態は「押されている(--on)=非表示/ロック中」で表し、ツールチップで現在の状態を言葉でも示す。
+        const hideBtn = document.createElement("button");
+        hideBtn.type = "button";
+        hideBtn.className = "prop-list__toggle" + (instance.hidden ? " prop-list__toggle--on" : "");
+        hideBtn.textContent = "👁";
+        hideBtn.title = instance.hidden ? "非表示中(クリックで表示)" : "表示中(クリックで非表示)";
+        hideBtn.setAttribute("aria-pressed", String(instance.hidden));
+        hideBtn.addEventListener("click", () => this.callbacks.onSetPropHidden(instance.id, !instance.hidden));
+        row.appendChild(hideBtn);
+
+        const lockBtn = document.createElement("button");
+        lockBtn.type = "button";
+        lockBtn.className = "prop-list__toggle" + (instance.locked ? " prop-list__toggle--on" : "");
+        lockBtn.textContent = "🔒";
+        lockBtn.title = instance.locked ? "ロック中(クリックで解除)" : "ロックなし(クリックでロック)";
+        lockBtn.setAttribute("aria-pressed", String(instance.locked));
+        lockBtn.addEventListener("click", () => this.callbacks.onSetPropLocked(instance.id, !instance.locked));
+        row.appendChild(lockBtn);
+
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "finger-preset-chip__delete";
@@ -134,6 +158,17 @@ export class PropPanel {
     // 寸法(cm)の数値入力(2026-12-18、ユーザー要望)。ギズモの拡大縮小とは別に実寸で指定できる。
     // 持たせ中でも使える(ギズモは自由配置中しか出ないため、持たせた小物のサイズはここでしか変えられない)。
     this.renderSizeFields(selected);
+
+    // ロック中・非表示中は動かす操作(持たせる/外す/ギズモ)を出さない。色と寸法は変えられる。
+    if (selected.locked || selected.hidden) {
+      const note = document.createElement("div");
+      note.className = "model-status";
+      note.textContent = selected.locked
+        ? "ロック中です。動かすときは一覧の🔒で解除してください。"
+        : "非表示中です。動かすときは一覧の👁で表示してください。";
+      this.actionsEl.appendChild(note);
+      return;
+    }
 
     if (selected.attachedTo) {
       const row = document.createElement("div");
