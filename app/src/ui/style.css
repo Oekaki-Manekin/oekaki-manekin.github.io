@@ -459,6 +459,38 @@ body,
   color: #fff !important;
 }
 
+/* 小物一覧の表示/非表示(👁)・ロック(🔒)トグル(2026-12-21)。
+   既定(表示中・ロックなし)は薄く、押されている(非表示/ロック中)ときだけアクセント色にして目立たせる。
+   ".panel-section button"の詳細度に勝たせるため!important(.pose-part-chipと同じ理由)。 */
+.prop-list__toggle {
+  padding: 6px 6px !important;
+  opacity: 0.45;
+}
+
+.prop-list__toggle--on {
+  opacity: 1;
+  background: var(--accent) !important;
+  border-color: var(--accent) !important;
+}
+
+/* 画像レイヤー(2026-12-21)。ビューポートに重ねる、画面に固定の画像。
+   背面は3Dの後ろ(ビューポートの背景色の上)、前面は3Dの上。どちらもクリックを通す。
+   背面のz-index:-1を「ビューポートの中だけ」で効かせるため、ビューポートを独立した重なりの単位にする。 */
+.viewport {
+  isolation: isolate;
+}
+
+.image-layer {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  display: none;
+}
+
+.image-layer--back {
+  z-index: -1;
+}
+
 .inspector__title {
   font-size: 13px;
   margin-bottom: 8px;

@@ -27,6 +27,10 @@ export interface PropInstanceData {
   scale: [number, number, number];
   /** カラーピッカーで指定した色(2026-07-27)。旧バージョンのファイルには存在しない。 */
   colorOverride?: number | null;
+  /** 非表示(2026-12-21)。旧バージョンのファイルには存在しない=表示。 */
+  hidden?: boolean;
+  /** ロック(2026-12-21)。旧バージョンのファイルには存在しない=ロックなし。 */
+  locked?: boolean;
 }
 
 export interface PoseFile {

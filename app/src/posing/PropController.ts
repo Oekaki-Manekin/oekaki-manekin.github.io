@@ -23,6 +23,16 @@ export interface PropInstance {
   attachedCharacterId: string | null;
   /** カラーピッカーで指定した色(全パーツ一括、2026-07-27)。未指定ならnull=propDefsのパーツごとの既定色のまま。 */
   colorOverride: number | null;
+  /**
+   * 非表示(2026-12-21、ユーザー要望)。object.visible=falseで表現する。画面・PNG書き出しに出ず、
+   * クリック対象からも外れる(pickFilterがvisibleを見るため、キャラの非表示と同じ扱いになる)。
+   */
+  hidden: boolean;
+  /**
+   * ロック(2026-12-21、ユーザー要望)。3Dビューのクリックで選ばれず、ギズモも付かない。
+   * ポーズ操作中に床・壁・椅子等を誤って掴むのを防ぐため。一覧から選べば色・寸法は変えられる。
+   */
+  locked: boolean;
 }
 
 const _euler = new THREE.Euler();
@@ -228,8 +238,9 @@ export class PropController {
     // 非表示にしているキャラクターに持たせている小物は、親(手ボーン)ごと隠れて見えていないので
     // クリック対象からも外す(2026-08-03、ユーザー要望「非表示のものはいない扱い」)。
     // 自由配置の小物はキャラクターの表示状態に関係なく従来通り選択できる。
+    // ロック中の小物もクリック対象から外す(奥にある別の小物はそのまま選べる)。
     const hits = this.raycaster.intersectObjects(
-      filterPickable(this.instances.map((i) => i.object)),
+      filterPickable(this.instances.filter((i) => !i.locked).map((i) => i.object)),
       true,
     );
     const hitInstance = hits.length > 0 ? this.findInstanceForHit(hits[0].object) : undefined;
@@ -274,10 +285,36 @@ export class PropController {
       attachedTo: null,
       attachedCharacterId: null,
       colorOverride: null,
+      hidden: false,
+      locked: false,
     };
     this.instances.push(instance);
     this.select(instance.id);
     return instance;
+  }
+
+  /** 表示/非表示を切り替える。非表示にした小物からはギズモを外す(見えない物を動かせてしまうため)。 */
+  setHidden(id: string, hidden: boolean): void {
+    const instance = this.instances.find((i) => i.id === id);
+    if (!instance) return;
+    instance.hidden = hidden;
+    instance.object.visible = !hidden;
+    if (this.selectedId === id) this.select(id);
+  }
+
+  /** ロックを切り替える。ロック中はギズモを付けない(select()の判定に任せる)。 */
+  setLocked(id: string, locked: boolean): void {
+    const instance = this.instances.find((i) => i.id === id);
+    if (!instance) return;
+    instance.locked = locked;
+    if (this.selectedId === id) this.select(id);
+  }
+
+  /** 保存データの表示・ロック状態を復元直後のインスタンスへ反映する(旧ファイルは項目なし=表示・ロックなし)。 */
+  private applyFlags(instance: PropInstance, d: PropInstanceData): void {
+    instance.hidden = d.hidden === true;
+    instance.locked = d.locked === true;
+    instance.object.visible = !instance.hidden;
   }
 
   /**
@@ -333,7 +370,8 @@ export class PropController {
   select(id: string | null): void {
     this.selectedId = id;
     const instance = id ? this.instances.find((i) => i.id === id) : undefined;
-    if (instance && !instance.attachedTo) {
+    // ギズモを付けるのは「自由配置・ロックなし・表示中」のときだけ。
+    if (instance && !instance.attachedTo && !instance.locked && !instance.hidden) {
       this.transformControls.attach(instance.object);
     } else {
       this.transformControls.detach();
@@ -366,7 +404,7 @@ export class PropController {
     this.scene.attach(instance.object);
     instance.attachedTo = null;
     instance.attachedCharacterId = null;
-    if (this.selectedId === id) this.transformControls.attach(instance.object);
+    if (this.selectedId === id) this.select(id);
   }
 
   /** 指定キャラクターに現在持たせている全プロップを外す(VRM差し替えでdisposeする前の安全策)。 */
@@ -390,6 +428,8 @@ export class PropController {
         rotationDeg: [euler.x * RAD2DEG, euler.y * RAD2DEG, euler.z * RAD2DEG],
         scale: [instance.object.scale.x, instance.object.scale.y, instance.object.scale.z],
         colorOverride: instance.colorOverride,
+        hidden: instance.hidden,
+        locked: instance.locked,
       };
     });
   }
@@ -422,7 +462,10 @@ export class PropController {
         attachedTo: null,
         attachedCharacterId: null,
         colorOverride,
+        hidden: false,
+        locked: false,
       };
+      this.applyFlags(instance, d);
       this.instances.push(instance);
       if (d.attachedTo) {
         const targetSlotId =
@@ -468,7 +511,10 @@ export class PropController {
         attachedTo: null,
         attachedCharacterId: null,
         colorOverride,
+        hidden: false,
+        locked: false,
       };
+      this.applyFlags(instance, d);
       this.instances.push(instance);
       if (d.attachedTo) {
         this.attach(d.instanceId, d.attachedTo, character, characterId);
